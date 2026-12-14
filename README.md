@@ -1,4 +1,4 @@
-# ClaudeAnimationPlugin v3.0.0
+# ClaudeAnimationPlugin v3.1.0
 
 MCP-сервер для создания процедурных 2D-анимаций и MP4. Версия 3.0.0 сохраняет Canvas-рендерер `renderer.cjs` из v2.3.0 без изменений и добавляет устойчивую очередь, персистентные задания, проверку MP4, диагностику и экспорт резервного пакета.
 
@@ -12,6 +12,26 @@ MCP-сервер для создания процедурных 2D-анимац�
 - Формат видео: 1080×1920, 30 FPS; параметры кодирования сохранены (`libx264`, `veryfast`, CRF 20, `yuv420p`, `+faststart`).
 
 `renderer.cjs` сохранён побайтно относительно архива v2.3.0.
+
+## Новое в 3.1.0 — Smart LOCAL Render
+
+- `make_video` принимает `mode: "local"` или `mode: "remote"` (по умолчанию REMOTE для обратной совместимости).
+- LOCAL-задание не попадает в серверную очередь и не вызывает Canvas/FFmpeg на MCP-сервере. Автоматического переключения на REMOTE нет.
+- `set_local_device_profile` / `get_local_device_profile` сохраняют профиль устройства. Smart-подбор стартовых настроек: до 900 MB доступной RAM — 480×854/20 FPS; до 1600 MB — 720×1280/24 FPS; выше — 1080×1920/30 FPS.
+- Добавлен companion worker `local-worker.mjs`: он забирает только LOCAL-задания, повторно оценивает свободную RAM и место на диске, последовательно генерирует кадры через сохранённый Canvas renderer, кодирует и проверяет MP4 на компьютере, сохраняет файл локально и передаёт серверу только статус/путь/метаданные. Сам MP4 на сервер не отправляется.
+- Локальный исполнитель использует те же `renderer.cjs`, `@napi-rs/canvas` и `ffmpeg-static`. Путь сохранения задаётся `LOCAL_RENDER_OUTPUT`.
+- Для связи companion с MCP-сервером задайте одинаковый секрет `LOCAL_RENDER_TOKEN` в окружении сервера и companion. Без секрета локальные HTTP endpoints закрыты.
+- LOCAL статусы: `waiting_for_local_device`, `preparing_local`, `rendering_local`, `verifying_local`, `done_local`, `error_local`. `retry_video_job` для LOCAL возвращает задание только в локальную очередь ожидания.
+
+**Ограничение платформы:** этот выпуск содержит работающий Node.js companion для устройств/ОС, где устанавливаются Node.js 20+, `@napi-rs/canvas` и `ffmpeg-static` (обычные настольные Windows/macOS/Linux). Это не нативное Android-приложение. Android/Termux не заявляется как поддерживаемый до отдельной сборки и проверки Android-совместимого Canvas/MP4 backend. Профиль Android можно сохранить, но это само по себе не означает, что companion сможет запуститься на Android. Не запускайте LOCAL без совместимого companion: задание останется в `waiting_for_local_device`, серверный рендер не начнётся.
+
+### Запуск LOCAL companion
+
+1. На том же устройстве, где должен сохраниться MP4, установите Node.js 20+ и зависимости проекта (`npm install`).
+2. На MCP-сервере задайте случайный `LOCAL_RENDER_TOKEN` и перезапустите его.
+3. На локальном устройстве задайте `LOCAL_RENDER_SERVER` (адрес MCP-сервера), тот же `LOCAL_RENDER_TOKEN`, при необходимости `LOCAL_RENDER_OUTPUT`.
+4. Запустите `node local-worker.mjs`. Companion будет ожидать LOCAL-задания.
+5. Вызовите `set_local_device_profile` один раз, затем `make_video` с `mode: "local"`. Итоговый MP4 остаётся в `LOCAL_RENDER_OUTPUT` на локальном устройстве.
 
 ## Новое в 3.0.0
 
@@ -59,6 +79,7 @@ MCP endpoint: `/mcp`. Health check: `/health`.
 | `S3_SECRET_ACCESS_KEY` | — | Secret key |
 | `S3_FORCE_PATH_STYLE` | `false` | Включить path-style адресацию при необходимости |
 | `S3_PREFIX` | `claude-animation` | Префикс объектов в bucket |
+| `LOCAL_RENDER_TOKEN` | — | Обязательный общий секрет для companion; LOCAL API закрыт без него |
 
 Не коммитьте секреты в репозиторий. Используйте Environment Variables панели хостинга.
 

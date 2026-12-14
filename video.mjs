@@ -15,6 +15,7 @@ const { createRenderer } = require("./renderer.cjs");
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(here, "data"));
 const OUT_DIR = path.join(DATA_DIR, "videos");
 const JOB_DIR = path.join(DATA_DIR, "jobs");
+const DEVICE_PROFILE_FILE = path.join(DATA_DIR, "local-device.json");
 const MAX_RETRIES = Math.max(0, Number(process.env.RENDER_RETRIES ?? 2));
 const RETENTION_DAYS = process.env.VIDEO_RETENTION_DAYS === "0" ? 0 : Number(process.env.VIDEO_RETENTION_DAYS || 0);
 fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -37,7 +38,9 @@ function publicJob(j) {
   return {
     id: j.id, title: j.title, status: j.status, progress: j.progress || 0,
     created: j.created, updated: j.updated, attempts: j.attempts || 0,
-    error: j.error || null, totalSeconds: j.totalSeconds, url: `/v/${j.id}.mp4`,
+    error: j.error || null, totalSeconds: j.totalSeconds, mode: j.mode || "remote",
+    local: j.mode === "local" ? { device: j.device || null, settings: j.settings || null, outputPath: j.outputPath || null } : null,
+    url: j.mode === "remote" ? `/v/${j.id}.mp4` : null,
     diagnostics: j.diagnostics || [],
   };
 }
@@ -59,13 +62,16 @@ function bootstrap() {
     try {
       const j = JSON.parse(fs.readFileSync(path.join(JOB_DIR, name), "utf8"));
       if (!j?.id || !j.data) continue;
-      if (j.status === "done" && ((!fs.existsSync(j.file || videoPath(j.id)) && !j.storage?.type) || (fs.existsSync(j.file || videoPath(j.id)) && fs.statSync(j.file || videoPath(j.id)).size === 0))) {
+      if (j.mode === "local" && ["preparing_local", "rendering_local", "verifying_local"].includes(j.status)) {
+        j.status = "waiting_for_local_device"; j.localClaimed = false; j.progress = 0;
+        j.error = "Локальный исполнитель был прерван; ожидается повторное подключение companion.";
+      } else if (j.status === "done" && ((!fs.existsSync(j.file || videoPath(j.id)) && !j.storage?.type) || (fs.existsSync(j.file || videoPath(j.id)) && fs.statSync(j.file || videoPath(j.id)).size === 0))) {
         j.status = "queued"; j.progress = 0; j.error = "Готовый MP4 отсутствует; задание поставлено на повторный рендер.";
       } else if (["rendering", "verifying", "uploading"].includes(j.status)) {
         j.status = "queued"; j.progress = 0; j.error = "Восстановлено после перезапуска; рендер будет повторён.";
       }
       jobs.set(j.id, j);
-      if (j.status === "queued" || j.status === "retrying") queue.push(j.id);
+      if ((j.mode || "remote") === "remote" && (j.status === "queued" || j.status === "retrying")) queue.push(j.id);
     } catch (e) { console.error("Cannot restore job", name, safeError(e)); }
   }
   queue.sort((a, b) => (jobs.get(a)?.created || 0) - (jobs.get(b)?.created || 0));
@@ -221,6 +227,57 @@ async function run(j) {
   }
 }
 
+export function getLocalDeviceProfile() {
+  try { return JSON.parse(fs.readFileSync(DEVICE_PROFILE_FILE, "utf8")); } catch { return null; }
+}
+export function saveLocalDeviceProfile(profile) {
+  const normalized = {
+    model: String(profile.model || "").slice(0, 120), processor: String(profile.processor || "").slice(0, 120),
+    ramTotalMb: Number(profile.ramTotalMb), ramAvailableMb: Number(profile.ramAvailableMb),
+    storageFreeMb: Number(profile.storageFreeMb), os: String(profile.os || "").slice(0, 80),
+    osVersion: String(profile.osVersion || "").slice(0, 80), updated: new Date().toISOString(),
+  };
+  if (!normalized.model || !normalized.processor || !normalized.os || !normalized.osVersion ||
+      ![normalized.ramTotalMb, normalized.ramAvailableMb, normalized.storageFreeMb].every(n => Number.isFinite(n) && n > 0) ||
+      normalized.ramAvailableMb > normalized.ramTotalMb) throw new Error("Некорректный профиль устройства.");
+  atomicJson(DEVICE_PROFILE_FILE, normalized); return normalized;
+}
+export function createLocalJob(data) {
+  bootstrap();
+  const profile = getLocalDeviceProfile();
+  if (!profile) throw new Error("Сначала сохраните профиль локального устройства через set_local_device_profile.");
+  const id = randomBytes(8).toString("hex");
+  const totalSeconds = (data.scenes || []).reduce((sum, scene) => sum + (scene.duration || 4), 0);
+  const available = profile.ramAvailableMb;
+  const width = available < 900 ? 480 : available < 1600 ? 720 : 1080;
+  const height = Math.round(width * 16 / 9);
+  const fps = available < 900 ? 20 : available < 1600 ? 24 : 30;
+  const settings = { width, height, fps, quality: available < 900 ? "balanced" : "high", encoder: "h264", strategy: "sequential-scenes", maxWorkingSetMb: Math.max(256, Math.floor(available * 0.55)) };
+  const j = { id, title: data.title || "Untitled", data: structuredClone(data), mode: "local", device: profile,
+    settings, status: "waiting_for_local_device", progress: 0, file: null, outputPath: null,
+    created: Date.now(), updated: Date.now(), attempts: 0, totalSeconds, diagnostics: [], localClaimed: false };
+  jobs.set(id, j); persist(j); return id;
+}
+export function claimLocalJob() {
+  bootstrap();
+  const j = [...jobs.values()].filter(x => x.mode === "local" && x.status === "waiting_for_local_device" && !x.localClaimed).sort((a,b) => a.created-b.created)[0];
+  if (!j) return null;
+  j.localClaimed = true; j.status = "preparing_local"; j.progress = 0; persist(j);
+  return { job: publicJob(j), storyboard: j.data, settings: j.settings };
+}
+export function updateLocalJob(id, update) {
+  bootstrap(); const j = jobs.get(id);
+  if (!j || j.mode !== "local") return null;
+  const allowed = new Set(["preparing_local", "rendering_local", "verifying_local", "done_local", "error_local"]);
+  if (update.status && !allowed.has(update.status)) throw new Error("Недопустимый статус локального задания.");
+  if (update.status) j.status = update.status;
+  if (Number.isFinite(update.progress)) j.progress = Math.max(0, Math.min(1, update.progress));
+  if (update.outputPath) j.outputPath = String(update.outputPath).slice(0, 500);
+  if (update.error) j.error = String(update.error).slice(0, 2000);
+  if (update.device) j.device = { ...j.device, ...update.device };
+  if (update.verification) j.verification = update.verification;
+  persist(j); return publicJob(j);
+}
 export function startVideoJob(data) {
   bootstrap();
   const id = randomBytes(8).toString("hex");
@@ -243,7 +300,12 @@ export function retryJob(id) {
   bootstrap();
   const j = jobs.get(id);
   if (!j) return { ok: false, error: "Задание не найдено." };
-  if (["queued", "rendering", "verifying", "uploading", "retrying"].includes(j.status)) return { ok: false, error: `Задание уже выполняется (${j.status}).` };
+  if (["queued", "rendering", "verifying", "uploading", "retrying", "preparing_local", "rendering_local", "verifying_local"].includes(j.status)) return { ok: false, error: `Задание уже выполняется (${j.status}).` };
+  if (j.mode === "local") {
+    j.status = "waiting_for_local_device"; j.localClaimed = false; j.progress = 0; j.error = null;
+    j.outputPath = null; j.verification = null; persist(j);
+    return { ok: true, job: publicJob(j) };
+  }
   j.status = "queued"; j.progress = 0; j.error = null; j.attempts = 0;
   try { fs.rmSync(j.file, { force: true }); } catch {}
   persist(j); queue.push(id); void pump();

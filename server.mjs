@@ -5,7 +5,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { validate, BACKGROUNDS, POSES, MOODS, KINDS, ENTERS } from "./storyboard.mjs";
 import {
-  startVideoJob, serveVideo, getJob, listJobs, retryJob, diagnostics, renderBundle,
+  startVideoJob, createLocalJob, getLocalDeviceProfile, saveLocalDeviceProfile, claimLocalJob, updateLocalJob, serveVideo, getJob, listJobs, retryJob, diagnostics, renderBundle,
 } from "./video.mjs";
 
 const PORT = process.env.PORT || 8787;
@@ -23,7 +23,7 @@ const INSTRUCTIONS = `
 7. Движение. Не делай слайд-шоу. Меняй позы и эмоции, используй входы персонажей, полёт, покачивание, частицы и camera.motion (push-in, pull-out, pan-left, pan-right, shake). Чередуй общие и крупные планы. Движение должно быть непрерывным: easing, циклическое покачивание, независимые фазы массовки, параллакс и движение частиц. Не ограничиваивай динамику одним появлением текста.
 8. Эффекты и графика. По необходимости добавляй effects: crowd, rain, snow, fog, lightning, spotlight, dust, parallax. Используй их только если они помогают сюжету. Заголовки и реплики должны оставаться читаемыми и не закрывать лица. Фиксированный seed обеспечивает повторяемость кадров.
 9. Проверка. Вызови check_storyboard. Исправь все ошибки; замечания исправляй, если нет сюжетной причины. Только потом вызывай make_video.
-10. Результат. После make_video отдай пользователю ссылку. Не пиши длинный пересказ.
+10. Результат. Для REMOTE после make_video отдай ссылку. Для LOCAL сначала проверь сохранённый профиль через get_local_device_profile; если его нет, один раз вызови set_local_device_profile с характеристиками устройства. Затем вызови make_video с mode="local". LOCAL никогда не запускает серверный рендер и не имеет REMOTE fallback. Запусти/проверь локальный companion; дождись done_local через get_video_status и сообщи локальный outputPath. Не называй задание готовым MP4 до done_local.
 
 Не заявляй, что рендерер анализирует референсное видео или генерирует фотореалистичные сцены. Это процедурная стилизованная 2D-графика на Canvas: он рисует доступные типы окружения, персонажей, предметы, эффекты и текст по заданным параметрам. location.description помогает модели спроектировать сцену, а реальное оформление сейчас строится типом локации и props. Рендерер не копирует пиксель-в-пиксель чужой ролик.
 `.trim();
@@ -111,10 +111,11 @@ function makeServer() {
       description:
         "ВСЕГДА вызывай перед make_video. Проверяет раскадровку: длины текста, число персонажей, позы, " +
         "перекрытия, сюжетную дугу, непрерывность персонажей и окружения, набор эффектов. Возвращает ошибки и советы. Исправь и вызови снова, пока не станет чисто.",
-      inputSchema: storyShape,
+      inputSchema: { ...storyShape, mode: z.enum(["remote", "local"]).optional().default("remote").describe("remote — существующий серверный рендер; local — только локальный исполнитель, без серверного fallback") },
     },
     async (args) => {
-      const v = validate(args);
+      const { mode = "remote", ...story } = args;
+      const v = validate(story);
       return { content: [{ type: "text", text: (v.ok ? "OK, можно рендерить.\n" : "Нельзя рендерить.\n") + issuesText(v) + `\nВсего ${v.total} с.` }] };
     }
   );
@@ -124,22 +125,40 @@ function makeServer() {
     {
       title: "Make video file",
       description:
-        "ЕДИНСТВЕННЫЙ способ сделать анимацию или видео с персонажами: не рисуй сам. Собирает настоящий MP4 (вертикальный 9:16, мультяшный плоский стиль) и возвращает ССЫЛКУ на файл. " +
-        "Сначала check_storyboard. Файл готовится 1-3 минуты; страница по ссылке обновляется сама. " +
-        "Отдай пользователю ссылку одной строкой.",
-      inputSchema: storyShape,
+        "Создаёт настоящее MP4 из раскадровки. Сначала check_storyboard. По умолчанию mode=remote использует существующий серверный рендер и возвращает URL. mode=local создаёт задание только для подключённого локального companion: финальный рендер выполняется на companion, MP4 остаётся на его устройстве, сервер получает только статус и путь. LOCAL не переключается на REMOTE при ошибках. Для LOCAL сначала сохраните профиль через set_local_device_profile.",
+      inputSchema: { ...storyShape, mode: z.enum(["remote", "local"]).optional().default("remote").describe("remote — существующий серверный рендер; local — только локальный исполнитель, без серверного fallback") },
     },
     async (args) => {
-      const v = validate(args);
+      const { mode = "remote", ...story } = args;
+      const v = validate(story);
       if (!v.ok) return { isError: true, content: [{ type: "text", text: "Видео не запущено.\n" + issuesText(v) }] };
-      const id = startVideoJob(args);
-      const url = `${BASE}/v/${id}.mp4`;
-      return {
-        content: [{ type: "text", text: `Видео «${args.title}» (${v.total} с) поставлено в очередь. ID: ${id}. Статус можно проверить через get_video_status. Ссылка: ${url}\nСтраница обновится сама, когда MP4 будет готов и проверен.` + (v.warnings.length ? "\n" + issuesText({ ...v, errors: [], tips: [] }) : "") }],
-        structuredContent: { url, seconds: v.total, job_id: id, status: "queued" },
-      };
+      let id;
+      try { id = mode === "local" ? createLocalJob(story) : startVideoJob(story); }
+      catch (e) { return { isError: true, content: [{ type: "text", text: String(e.message || e) }] }; }
+      const url = mode === "remote" ? `${BASE}/v/${id}.mp4` : null;
+      const text = mode === "local"
+        ? `LOCAL-задание «${story.title}» (${v.total} с) создано. Серверный рендер НЕ запускается. ID: ${id}. Smart LOCAL подобрал ${getJob(id)?.local?.settings?.width}x${getJob(id)?.local?.settings?.height}, ${getJob(id)?.local?.settings?.fps} FPS. Запустите локальный companion, подключённый к этому MCP-серверу. MP4 будет сохранён на устройстве companion; сервер получит только статус и путь, не видеофайл.`
+        : `Видео «${story.title}» (${v.total} с) поставлено в очередь. ID: ${id}. Статус можно проверить через get_video_status. Ссылка: ${url}\nСтраница обновится сама, когда MP4 будет готов и проверен.`;
+      return { content: [{ type: "text", text: text + (v.warnings.length ? "\n" + issuesText({ ...v, errors: [], tips: [] }) : "") }],
+        structuredContent: { url, seconds: v.total, job_id: id, mode, status: mode === "local" ? "waiting_for_local_device" : "queued" } };
     }
   );
+  server.registerTool(
+    "set_local_device_profile",
+    { title: "Save LOCAL device profile", description: "Один раз сохранить характеристики устройства для Smart LOCAL Render. Данные хранятся на сервере плагина как профиль выбора параметров; Companion дополнительно проверяет фактические ресурсы локально.", inputSchema: {
+      model: z.string().min(1).max(120), processor: z.string().min(1).max(120),
+      ramTotalMb: z.number().positive(), ramAvailableMb: z.number().positive(), storageFreeMb: z.number().positive(),
+      os: z.string().min(1).max(80), osVersion: z.string().min(1).max(80),
+    } },
+    async (args) => { try { const profile = saveLocalDeviceProfile(args); return { content: [{ type: "text", text: "Профиль устройства сохранён: " + JSON.stringify(profile) }], structuredContent: profile }; }
+      catch (e) { return { isError: true, content: [{ type: "text", text: String(e.message || e) }] }; } }
+  );
+  server.registerTool(
+    "get_local_device_profile",
+    { title: "Get LOCAL device profile", description: "Получить ранее сохранённый профиль устройства Smart LOCAL Render.", inputSchema: {} },
+    async () => { const profile = getLocalDeviceProfile(); return profile ? { content: [{ type: "text", text: JSON.stringify(profile) }], structuredContent: profile } : { content: [{ type: "text", text: "Профиль устройства ещё не сохранён." }] }; }
+  );
+
   server.registerTool(
     "get_video_status",
     { title: "Video job status", description: "Получить актуальный статус, прогресс, ошибки и результаты проверки задания рендеринга.", inputSchema: { job_id: z.string().regex(/^[a-f0-9]+$/) } },
@@ -196,6 +215,19 @@ function makeServer() {
 
 http.createServer(async (req, res) => {
   if (req.url.startsWith("/v/")) return serveVideo(req, res);
+  const localToken = process.env.LOCAL_RENDER_TOKEN || "";
+  const authLocal = () => Boolean(localToken) && req.headers.authorization === `Bearer ${localToken}`;
+  if (req.url === "/api/local/next" && req.method === "GET") {
+    if (!authLocal()) { res.writeHead(401).end("unauthorized"); return; }
+    const task = claimLocalJob(); res.writeHead(task ? 200 : 204, { "Content-Type": "application/json" }); res.end(task ? JSON.stringify(task) : ""); return;
+  }
+  const localUpdate = /^\/api\/local\/jobs\/([a-f0-9]+)\/status$/.exec(new URL(req.url, BASE).pathname);
+  if (localUpdate && req.method === "POST") {
+    if (!authLocal()) { res.writeHead(401).end("unauthorized"); return; }
+    let raw = ""; for await (const chunk of req) { raw += chunk; if (raw.length > 20000) break; }
+    try { const result = updateLocalJob(localUpdate[1], JSON.parse(raw || "{}")); res.writeHead(result ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(result || { error: "not_found" })); }
+    catch (e) { res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: String(e.message || e) })); } return;
+  }
   const apiStatus = /^\/api\/jobs\/([a-f0-9]+)$/.exec(new URL(req.url, BASE).pathname);
   if (apiStatus && req.method === "GET") {
     const job = getJob(apiStatus[1]);
@@ -219,4 +251,4 @@ http.createServer(async (req, res) => {
   res.on("close", () => { transport.close(); server.close(); });
   await server.connect(transport);
   await transport.handleRequest(req, res);
- }).listen(PORT, () => console.log("MCP v3.0.0 on :" + PORT + "/mcp, public base " + BASE));
+ }).listen(PORT, () => console.log("MCP v3.1.0 on :" + PORT + "/mcp, public base " + BASE));
