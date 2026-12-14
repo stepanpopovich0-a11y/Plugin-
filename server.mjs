@@ -10,23 +10,40 @@ const PORT = process.env.PORT || 8787;
 const BASE = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/$/, "");
 
 const INSTRUCTIONS = `
-Как делать анимации и видео в этом приложении. Следуй порядку, не пропуская шагов.
+Как делать анимации и видео в этом приложении. Следуй порядку.
 
-1. Мысль. Сформулируй одной фразой, что зритель должен ПОНЯТЬ или почувствовать. Если фразы нет, видео не нужно.
-2. Раскадровка до кода. 3-6 сцен по 3-6 секунд: завязка (крючок), развитие, кульминация, поворот. Финал должен переворачивать начало.
-   У каждой сцены: короткий headline (до 24 знаков), subtitle (до 38), один главный актёр, одна идея.
-3. Один герой, остальные массовка. Герой крупно в центре, массовка по краям (x 10-35 и 65-90), не ближе 15 к герою.
-4. Цвет и смысл. Смена фона day -> night или полоска meter показывают перемену. Конфетти (confetti) только на радость.
-5. Проверка. Вызови check_storyboard и исправь ВСЕ errors и warnings. Только потом make_video.
-6. После make_video отдай пользователю ссылку и скажи, что файл будет готов через 1-3 минуты, а страница обновится сама.
-7. Не пиши длинный пересказ. Одна строка: что в видео и ссылка.
+1. Мысль и сценарий. Сформулируй одну мысль, которую зритель должен понять или почувствовать. Строй историю с крючком, развитием, кульминацией и запоминающимся поворотом.
+2. Раскадровка. Обычно 3–6 сцен по 3–6 секунд. В каждой сцене укажи действие, headline (до 24 знаков), subtitle (до 38) и при необходимости caption.
+3. Постоянные персонажи. Повторяющегося героя создай один раз в characters и используй тот же characterId. Сохраняй лицо, волосы и комплект одежды в продолжении истории. Одежду выбирай под сюжет; главный герой без плаща по умолчанию. Для массовки используй разных людей с разными причёсками, одеждой, ростом и оттенками кожи, не клонируй одного персонажа.
+4. Композиция и ассеты. Планируй изображение слоями: дальний фон, архитектура, средний план, мебель и предметы, персонажи, частицы, заголовки и графика. Главный герой должен читаться сразу; массовка не перекрывает действие.
+5. Сюжетные локации. Не выбирай фон случайно. Определи место из логики происходящего и заполни location: type, name, description, props, lighting, weather, continuityId. Типы-основы: day/night/sunset, park, interior, space, beach, school, street, apartment, house, alley, basement, castle, village, arena, locker-room, stadium, spaceship, station, alien-planet, forest, mountain, cave, restaurant, shop, hospital, factory, desert, snowy-town. Это не готовый каталог сюжетов: конкретную планировку, архитектуру и атмосферу опиши сам. В props укажи 2–6 важных объектов. Если герои возвращаются в то же место, используй тот же continuityId и сохраняй основные детали; при перемещении меняй локацию логично.
+6. Свет и атмосфера. lighting и weather должны соответствовать месту и эмоции. Используй смену времени суток, контраст, дождь/снег и meter только если они усиливают историю.
+7. Движение. Не делай слайд-шоу. Меняй позы и эмоции, используй входы персонажей, полёт, покачивание, частицы и camera.motion (push-in, pull-out, pan-left, pan-right, shake). Чередуй общие и крупные планы. Движение должно быть непрерывным: easing, циклическое покачивание, независимые фазы массовки, параллакс и движение частиц. Не ограничиваивай динамику одним появлением текста.
+8. Эффекты и графика. По необходимости добавляй effects: crowd, rain, snow, fog, lightning, spotlight, dust, parallax. Используй их только если они помогают сюжету. Заголовки и реплики должны оставаться читаемыми и не закрывать лица. Фиксированный seed обеспечивает повторяемость кадров.
+9. Проверка. Вызови check_storyboard. Исправь все ошибки; замечания исправляй, если нет сюжетной причины. Только потом вызывай make_video.
+10. Результат. После make_video отдай пользователю ссылку. Не пиши длинный пересказ.
 
-НИКОГДА не рисуй персонажей и сюжеты сам в SVG/HTML/canvas: рисует только make_video по готовому набору (герой, прохожие, машина, город).
-Твоя работа: придумать сюжет и описать сцены данными. Стиль уже встроен.
+Не заявляй, что рендерер анализирует референсное видео или генерирует фотореалистичные сцены. Это процедурная стилизованная 2D-графика на Canvas: он рисует доступные типы окружения, персонажей, предметы, эффекты и текст по заданным параметрам. location.description помогает модели спроектировать сцену, а реальное оформление сейчас строится типом локации и props. Рендерер не копирует пиксель-в-пиксель чужой ролик.
 `.trim();
 
+const lookSchema = {
+  color: z.string().optional().describe("Цвет верхней одежды, hex"),
+  pants: z.string().optional().describe("Цвет брюк, hex"),
+  skin: z.string().optional().describe("Цвет кожи, hex"),
+  hair: z.string().optional().describe("Цвет волос, hex"),
+  cape: z.boolean().optional().describe("Плащ; по умолчанию отсутствует даже у героя"),
+  capeColor: z.string().optional().describe("Цвет плаща, hex"),
+  shoesColor: z.string().optional().describe("Цвет обуви, hex"),
+  emblem: z.boolean().optional().describe("Показывать эмблему M у главного героя"),
+};
+const characterSchema = z.object({
+  id: z.string().min(1).max(32).describe("Постоянный id персонажа, например max"),
+  name: z.string().optional().describe("Имя персонажа"),
+  ...lookSchema,
+});
 const actorSchema = z.object({
-  kind: z.enum(KINDS).describe("hero = главный герой в плаще с буквой M; person = прохожий; car = машина"),
+  kind: z.enum(KINDS).describe("hero = главный герой без плаща по умолчанию; person = человек; car = машина"),
+  characterId: z.string().optional().describe("Ссылка на персонажа из characters для сохранения внешности и одежды между сценами"),
   x: z.number().min(0).max(100).optional().describe("Позиция по горизонтали, % ширины"),
   y: z.number().min(40).max(95).optional().describe("Ноги по вертикали, % высоты (по умолчанию 82-84)"),
   scale: z.number().min(0.5).max(1.6).optional(),
@@ -35,13 +52,23 @@ const actorSchema = z.object({
   enter: z.enum(ENTERS).optional().describe("Откуда выезжает в начале сцены"),
   holding: z.enum(["car"]).optional().describe("Что держит над головой (только вместе с pose=lift)"),
   fly: z.boolean().optional().describe("Парит в воздухе"),
-  cape: z.boolean().optional().describe("Дать плащ обычному человеку"),
   flip: z.boolean().optional(),
-  color: z.string().optional().describe("Цвет одежды, hex"),
+  ...lookSchema,
 });
+const locationSchema = z.object({
+  type: z.enum(BACKGROUNDS).optional().describe("Тип локации/визуальная основа под конкретный сюжет"),
+  name: z.string().max(80).optional().describe("Короткое имя места, например: Квартира Макса"),
+  description: z.string().max(240).optional().describe("Конкретное описание пространства: архитектура, планировка, глубина, характерные детали"),
+  props: z.array(z.string().max(50)).max(8).optional().describe("До 8 ключевых предметов окружения: стол, диван, вывеска, колонны и т.п."),
+  lighting: z.string().max(80).optional().describe("Свет: неоновые лампы, утренний солнечный свет, мерцание и т.п."),
+  weather: z.string().max(80).optional().describe("Погода, если сцена снаружи: дождь, снег, туман, ветер"),
+  continuityId: z.string().max(40).optional().describe("Одинаковый id при возвращении в то же место — сохраняй его оформление"),
+}).optional();
 const sceneSchema = z.object({
+  effects: z.array(z.enum(["crowd", "rain", "snow", "fog", "lightning", "spotlight", "dust", "parallax"])).max(7).optional().describe("Дополнительные анимированные эффекты сцены; выбирай только подходящие сюжету"),
   duration: z.number().min(2).max(8).default(4).describe("Секунды"),
-  background: z.enum(BACKGROUNDS).default("day"),
+  background: z.enum(BACKGROUNDS).default("day").describe("Совместимый резервный фон; при наличии location.type он задаёт локацию"),
+  location: locationSchema,
   headline: z.string().describe("Крупный жёлтый заголовок, до 24 знаков"),
   subtitle: z.string().optional().describe("Белая строка под заголовком, до 38 знаков"),
   caption: z.string().optional().describe("Белая плашка-реплика внизу, до 26 знаков"),
@@ -49,11 +76,18 @@ const sceneSchema = z.object({
     .describe("Полоска-индикатор под заголовком, плавно меняется от from к to"),
   confetti: z.boolean().optional(),
   rays: z.boolean().optional().describe("Лучи света за героями"),
+  camera: z.object({
+    zoom: z.number().min(0.8).max(1.6).optional().describe("Масштаб кадра: 1 = обычный"),
+    panX: z.number().min(-180).max(180).optional().describe("Сдвиг камеры по X в условных пикселях"),
+    panY: z.number().min(-180).max(180).optional().describe("Сдвиг камеры по Y в условных пикселях"),
+    motion: z.enum(["push-in", "pull-out", "pan-left", "pan-right", "shake"]).optional().describe("Динамика камеры в течение сцены"),
+  }).optional(),
   actors: z.array(actorSchema).max(8),
 });
 const storyShape = {
   title: z.string().describe("Название видео"),
   signs: z.array(z.string()).max(3).optional().describe("Вывески магазинов на фоне, по умолчанию КОФЕ/КНИГИ/ПЕКАРНЯ"),
+  characters: z.array(characterSchema).max(12).optional().describe("Постоянные профили персонажей. Определи внешность и одежду здесь один раз и используй characterId в каждой сцене."),
   scenes: z.array(sceneSchema).min(2).max(8),
 };
 
@@ -66,7 +100,7 @@ function issuesText(v) {
 }
 
 function makeServer() {
-  const server = new McpServer({ name: "animation-renderer", version: "2.0.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "animation-renderer", version: "2.3.0" }, { instructions: INSTRUCTIONS });
 
   server.registerTool(
     "check_storyboard",
@@ -74,7 +108,7 @@ function makeServer() {
       title: "Check storyboard",
       description:
         "ВСЕГДА вызывай перед make_video. Проверяет раскадровку: длины текста, число персонажей, позы, " +
-        "перекрытия, сюжетную дугу. Возвращает ошибки и советы. Исправь и вызови снова, пока не станет чисто.",
+        "перекрытия, сюжетную дугу, непрерывность персонажей и окружения, набор эффектов. Возвращает ошибки и советы. Исправь и вызови снова, пока не станет чисто.",
       inputSchema: storyShape,
     },
     async (args) => {

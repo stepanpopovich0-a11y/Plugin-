@@ -21,7 +21,7 @@ export async function encodeFrames({ width, height, fps, frames, ffmpegPath, out
   const ff = spawn(ffmpegPath, [
     "-y", "-v", "error",
     "-f", "rawvideo", "-pix_fmt", "rgba", "-s", `${width}x${height}`, "-r", String(fps), "-i", "-",
-    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p",
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
     "-movflags", "+faststart", tmp,
   ], { stdio: ["pipe", "ignore", "pipe"] });
   let err = "";
@@ -60,7 +60,7 @@ async function run(job, data) {
     if (fs.existsSync(fontFile)) GlobalFonts.registerFromPath(fontFile, "VidFont");
     const R = createRenderer({ createCanvas: (w, h) => createCanvas(w, h), font: "'VidFont','DejaVu Sans',sans-serif" });
     const total = R.setData(data);
-    const fps = 24, width = 720, height = 1280, K = width / R.W;
+    const fps = 30, width = 1080, height = 1920, K = width / R.W;
     const cv = createCanvas(width, height), ctx = cv.getContext("2d");
     const frames = Math.round(total * fps);
     await encodeFrames({
