@@ -1,24 +1,21 @@
-# Animation renderer for ChatGPT
+# Плагин для ChatGPT: анимации и видео-файлы
 
-An MCP app (ChatGPT "plugins" are now Apps built on MCP). It adds one tool,
-`render_animation`, which draws SVG/HTML animations inline in the chat.
+Инструменты:
+- `check_storyboard` проверяет раскадровку (длины текста, число персонажей, позы, сюжетная дуга).
+- `make_video` рисует вертикальное MP4 (9:16, плоский мультяшный стиль) и отдаёт ссылку на файл.
+- `render_animation` показывает SVG/HTML-анимацию прямо в чате.
 
-## Run
-    npm install
-    npm start                      # http://localhost:8787/mcp
-    npx cloudflared tunnel --url http://localhost:8787   # public HTTPS URL
+Как «думает» ChatGPT: инструкции сервера (INSTRUCTIONS в server.mjs) велят идти по шагам:
+мысль -> раскадровка -> check_storyboard -> исправления -> make_video. Плагин отказывается рендерить, пока есть ошибки.
 
-## Connect
-ChatGPT → Settings → Apps → Developer mode → Create app → URL `https://<tunnel>/mcp`.
+## Файлы в репозитории (все в корне)
+server.mjs, video.mjs, storyboard.mjs, renderer.cjs, package.json, DejaVuSans-Bold.ttf, README.md
 
-## Make it behave like Claude (paste into Custom Instructions)
-When an explanation has structure in space, time or flow (how X works, comparisons,
-algorithms, systems), write one sentence of intro, call `render_animation` with
-self-contained SVG (SMIL/CSS animation, 2-6 s loop) or small HTML+JS, transparent
-background, `currentColor` for strokes/text, a viewBox, no external resources.
-Then explain it in 2-3 short paragraphs. Skip it for simple factual answers.
+## Запуск
+Render: Build `npm install`, Start `npm start`. Адрес берётся из RENDER_EXTERNAL_URL (или задай PUBLIC_URL).
+Подключение: ChatGPT -> Плагины -> Добавить -> пользовательский сервер MCP -> https://<адрес>/mcp
 
-## Notes
-- The animation runs in a sandboxed iframe (`allow-scripts` only).
-- Not tested against ChatGPT itself; the exact host bridge can change, so if the
-  widget stays blank, check the current Apps SDK docs for `ui/notifications/tool-result`.
+## Заметки
+- Готовое видео живёт 1 час, потом удаляется.
+- Без звука.
+- Рендер идёт по одному видео за раз.
