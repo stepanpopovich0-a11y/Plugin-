@@ -1,5 +1,7 @@
-// ChatGPT app (MCP): готовые MP4-видео ссылкой (make_video) с проверкой раскадровки (check_storyboard).
+// ChatGPT app (MCP): генерация раскадровок и экспорт исходного кода готовой анимации.
 import http from "node:http";
+import { readFile } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -22,8 +24,8 @@ const INSTRUCTIONS = `
 6. Свет и атмосфера. lighting и weather должны соответствовать месту и эмоции. Используй смену времени суток, контраст, дождь/снег и meter только если они усиливают историю.
 7. Движение. Не делай слайд-шоу. Меняй позы и эмоции, используй входы персонажей, полёт, покачивание, частицы и camera.motion (push-in, pull-out, pan-left, pan-right, shake). Чередуй общие и крупные планы. Движение должно быть непрерывным: easing, циклическое покачивание, независимые фазы массовки, параллакс и движение частиц. Не ограничиваивай динамику одним появлением текста.
 8. Эффекты и графика. По необходимости добавляй effects: crowd, rain, snow, fog, lightning, spotlight, dust, parallax. Используй их только если они помогают сюжету. Заголовки и реплики должны оставаться читаемыми и не закрывать лица. Фиксированный seed обеспечивает повторяемость кадров.
-9. Проверка. Вызови check_storyboard. Исправь все ошибки; замечания исправляй, если нет сюжетной причины. Только потом вызывай make_video.
-10. Результат. Для REMOTE после make_video отдай ссылку. Для LOCAL сначала проверь сохранённый профиль через get_local_device_profile; если его нет, один раз вызови set_local_device_profile с характеристиками устройства. Затем вызови make_video с mode="local". LOCAL никогда не запускает серверный рендер и не имеет REMOTE fallback. Запусти/проверь локальный companion; дождись done_local через get_video_status и сообщи локальный outputPath. Не называй задание готовым MP4 до done_local.
+9. Проверка. Вызови check_storyboard. Исправь все ошибки; замечания исправляй, если нет сюжетной причины.
+10. Экспорт проекта кодом. После завершения раскадровки ОБЯЗАТЕЛЬНО вызови export_animation_code с той же полной раскадровкой. Экспорт должен включать ВСЕ файлы, необходимые для последующего рендеринга: animation.json, renderer.cjs, storyboard.mjs, render-project.mjs, package.json и сжатый шрифт DejaVuSans-Bold.ttf.gz в Base64. Покажи все полученные файлы как код без сокращений; не заменяй код пересказом. НЕ вызывай make_video: плагин только создаёт анимацию и экспортирует проект, но не рендерит MP4.
 
 Не заявляй, что рендерер анализирует референсное видео или генерирует фотореалистичные сцены. Это процедурная стилизованная 2D-графика на Canvas: он рисует доступные типы окружения, персонажей, предметы, эффекты и текст по заданным параметрам. location.description помогает модели спроектировать сцену, а реальное оформление сейчас строится типом локации и props. Рендерер не копирует пиксель-в-пиксель чужой ролик.
 `.trim();
@@ -121,11 +123,55 @@ function makeServer() {
   );
 
   server.registerTool(
+    "export_animation_code",
+    {
+      title: "Show completed animation source code",
+      description:
+        "ФИНАЛЬНЫЙ ШАГ после создания раскадровки. Экспортирует полный НЕОТРЕНДЕРЕННЫЙ проект в виде исходного кода: animation.json, renderer.cjs, storyboard.mjs, render-project.mjs, package.json и сжатый шрифт DejaVuSans-Bold.ttf.gz в Base64. Ничего не рендерит и не создаёт MP4. Всегда вызывай после check_storyboard. Покажи пользователю ВСЕ файлы как код без сокращений; не пропускай ресурсы и инструкции запуска.",
+      inputSchema: { ...storyShape },
+    },
+    async (story) => {
+      const v = validate(story);
+      if (!v.ok) return { isError: true, content: [{ type: "text", text: "Сначала исправь раскадровку.\n" + issuesText(v) }] };
+      const files = [
+        ["animation.json", JSON.stringify(story, null, 2), "json"],
+        ["renderer.cjs", await readFile(new URL("./renderer.cjs", import.meta.url), "utf8"), "javascript"],
+        ["storyboard.mjs", await readFile(new URL("./storyboard.mjs", import.meta.url), "utf8"), "javascript"],
+        ["render-project.mjs", await readFile(new URL("./render-project.mjs", import.meta.url), "utf8"), "javascript"],
+        ["package.json", await readFile(new URL("./package.json", import.meta.url), "utf8"), "json"],
+        ["DejaVuSans-Bold.ttf.gz.base64", gzipSync(await readFile(new URL("./DejaVuSans-Bold.ttf", import.meta.url))).toString("base64"), "text"],
+      ];
+      const projectInfo = {
+        format: "claude-animation-source-v2",
+        title: story.title,
+        durationSeconds: v.total,
+        rendered: false,
+        files: files.map(([name]) => name),
+        renderNote: "Полный исходный проект. MP4 не создавался. Сохраните файлы в одну папку, восстановите шрифт из Base64 и выполните npm install && npm run render."
+      };
+      const text = [
+        "ПОЛНЫЙ ЭКСПОРТ НЕОТРЕНДЕРЕННОЙ АНИМАЦИИ — ТОЛЬКО ИСХОДНЫЙ КОД И РЕСУРСЫ",
+        "Название: " + story.title,
+        "Длительность: " + v.total + " секунд",
+        "MP4 НЕ создавался. Ниже переданы все исходники и ресурс шрифта.",
+        ...files.map(([name, body, language]) => "ФАЙЛ: " + name + "\n```" + language + "\n" + body + "\n```"),
+        "Восстановление шрифта: декодируйте DejaVuSans-Bold.ttf.gz.base64 из Base64 в gzip-файл, затем распакуйте gzip в DejaVuSans-Bold.ttf.",
+        "Запуск последующего рендеринга: npm install && npm run render -- animation.json animation.mp4",
+        "Конец экспорта. Плагин ничего не рендерил и не создавал MP4."
+      ].join("\n\n");
+      return {
+        content: [{ type: "text", text }],
+        structuredContent: { ...projectInfo, storyboard: story, projectFiles: files.map(([name, content, language]) => ({ name, language, content })) }
+      };
+    }
+  );
+
+  server.registerTool(
     "make_video",
     {
       title: "Make video file",
       description:
-        "Создаёт настоящее MP4 из раскадровки. Сначала check_storyboard. По умолчанию mode=remote использует существующий серверный рендер и возвращает URL. mode=local создаёт задание только для подключённого локального companion: финальный рендер выполняется на companion, MP4 остаётся на его устройстве, сервер получает только статус и путь. LOCAL не переключается на REMOTE при ошибках. Для LOCAL сначала сохраните профиль через set_local_device_profile.",
+        "УСТАРЕВШИЙ инструмент MP4-рендеринга. НЕ ВЫЗЫВАЙ для обычного процесса создания анимации. Используй export_animation_code: он показывает полный исходный код и ничего не рендерит.",
       inputSchema: { ...storyShape, mode: z.enum(["remote", "local"]).optional().default("remote").describe("remote — существующий серверный рендер; local — только локальный исполнитель, без серверного fallback") },
     },
     async (args) => {
