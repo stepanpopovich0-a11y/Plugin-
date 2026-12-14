@@ -4,7 +4,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { validate, BACKGROUNDS, POSES, MOODS, KINDS, ENTERS } from "./storyboard.mjs";
-import { startVideoJob, serveVideo } from "./video.mjs";
+import {
+  startVideoJob, serveVideo, getJob, listJobs, retryJob, diagnostics, renderBundle,
+} from "./video.mjs";
 
 const PORT = process.env.PORT || 8787;
 const BASE = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/$/, "");
@@ -100,7 +102,7 @@ function issuesText(v) {
 }
 
 function makeServer() {
-  const server = new McpServer({ name: "animation-renderer", version: "2.3.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "animation-renderer", version: "3.0.0" }, { instructions: INSTRUCTIONS });
 
   server.registerTool(
     "check_storyboard",
@@ -133,16 +135,83 @@ function makeServer() {
       const id = startVideoJob(args);
       const url = `${BASE}/v/${id}.mp4`;
       return {
-        content: [{ type: "text", text: `Видео «${args.title}» (${v.total} с) рендерится. Ссылка: ${url}\nФайл будет готов через 1-3 минуты, страница обновится сама.` + (v.warnings.length ? "\n" + issuesText({ ...v, errors: [], tips: [] }) : "") }],
-        structuredContent: { url, seconds: v.total },
+        content: [{ type: "text", text: `Видео «${args.title}» (${v.total} с) поставлено в очередь. ID: ${id}. Статус можно проверить через get_video_status. Ссылка: ${url}\nСтраница обновится сама, когда MP4 будет готов и проверен.` + (v.warnings.length ? "\n" + issuesText({ ...v, errors: [], tips: [] }) : "") }],
+        structuredContent: { url, seconds: v.total, job_id: id, status: "queued" },
       };
     }
   );
+  server.registerTool(
+    "get_video_status",
+    { title: "Video job status", description: "Получить актуальный статус, прогресс, ошибки и результаты проверки задания рендеринга.", inputSchema: { job_id: z.string().regex(/^[a-f0-9]+$/) } },
+    async ({ job_id }) => {
+      const job = getJob(job_id);
+      return job
+        ? { content: [{ type: "text", text: JSON.stringify(job, null, 2) }], structuredContent: job }
+        : { isError: true, content: [{ type: "text", text: "Задание не найдено." }] };
+    }
+  );
+
+  server.registerTool(
+    "list_video_jobs",
+    { title: "List video jobs", description: "Список последних заданий, включая восстановленные после перезапуска.", inputSchema: { limit: z.number().int().min(1).max(100).optional() } },
+    async ({ limit }) => {
+      const result = listJobs(limit || 30);
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: { jobs: result } };
+    }
+  );
+
+  server.registerTool(
+    "get_renderer_diagnostics",
+    { title: "Renderer diagnostics", description: "Диагностика сервера, памяти, очереди, хранилища и недавних заданий.", inputSchema: {} },
+    async () => {
+      const result = diagnostics();
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }], structuredContent: result };
+    }
+  );
+
+  server.registerTool(
+    "retry_video_job",
+    { title: "Retry video job", description: "Повторно поставить завершившееся ошибкой или прерванное задание в очередь с сохранённой исходной раскадровкой.", inputSchema: { job_id: z.string().regex(/^[a-f0-9]+$/) } },
+    async ({ job_id }) => {
+      const result = retryJob(job_id);
+      return result.ok
+        ? { content: [{ type: "text", text: JSON.stringify(result.job, null, 2) }], structuredContent: result.job }
+        : { isError: true, content: [{ type: "text", text: result.error }] };
+    }
+  );
+
+  server.registerTool(
+    "export_render_bundle",
+    { title: "Export fallback render bundle", description: "Экспортировать исходную раскадровку и неизменённый исходник Canvas-рендерера для передачи совместимому внешнему Node.js worker при недоступности основного сервера. Это не запускает Node.js внутри ChatGPT.", inputSchema: { job_id: z.string().regex(/^[a-f0-9]+$/) } },
+    async ({ job_id }) => {
+      const result = renderBundle(job_id);
+      return result
+        ? { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: { job: result.job, format: result.format, renderInstructions: result.renderInstructions } }
+        : { isError: true, content: [{ type: "text", text: "Задание не найдено." }] };
+    }
+  );
+
   return server;
 }
 
 http.createServer(async (req, res) => {
   if (req.url.startsWith("/v/")) return serveVideo(req, res);
+  const apiStatus = /^\/api\/jobs\/([a-f0-9]+)$/.exec(new URL(req.url, BASE).pathname);
+  if (apiStatus && req.method === "GET") {
+    const job = getJob(apiStatus[1]);
+    res.writeHead(job ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(job || { error: "not_found" })); return;
+  }
+  if (req.url === "/api/jobs" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ jobs: listJobs(100) })); return;
+  }
+  if (req.url === "/api/diagnostics" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(diagnostics())); return;
+  }
+  const bundleMatch = /^\/api\/jobs\/([a-f0-9]+)\/render-bundle$/.exec(new URL(req.url, BASE).pathname);
+  if (bundleMatch && req.method === "GET") {
+    const bundle = renderBundle(bundleMatch[1]);
+    res.writeHead(bundle ? 200 : 404, { "Content-Type": "application/json" }).end(JSON.stringify(bundle || { error: "not_found" })); return;
+  }
   if (req.url === "/" || req.url === "/health") { res.writeHead(200, { "Content-Type": "text/plain" }).end("ok"); return; }
   if (!req.url.startsWith("/mcp")) { res.writeHead(404).end(); return; }
   const server = makeServer();
@@ -150,4 +219,4 @@ http.createServer(async (req, res) => {
   res.on("close", () => { transport.close(); server.close(); });
   await server.connect(transport);
   await transport.handleRequest(req, res);
-}).listen(PORT, () => console.log("MCP on :" + PORT + "/mcp, public base " + BASE));
+ }).listen(PORT, () => console.log("MCP v3.0.0 on :" + PORT + "/mcp, public base " + BASE));
